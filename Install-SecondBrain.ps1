@@ -8,7 +8,8 @@ param(
     [ValidateRange(1,60)][int]$Minutes = 5,
     [string]$OllamaModel,
     [switch]$NoSchedule,
-    [switch]$EnablePst
+    [switch]$EnablePst,
+    [switch]$EnableMailPhotos
 )
 $ErrorActionPreference = 'Stop'
 if (!$Python) { $Python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source }
@@ -55,13 +56,17 @@ try {
 
     $app = Join-Path $State 'app'
     $null = New-Item -ItemType Directory -Path $app -Force
-    foreach ($file in 'secondbrain.py','brain_core.py','brain_sources.py','brain_store.py','mail_sync.py','mail_oauth.py','Read-Outlook.ps1') {
+    foreach ($file in 'secondbrain.py','brain_core.py','brain_sources.py','brain_store.py','mail_sync.py','mail_oauth.py','mail_photos.py','Read-Outlook.ps1') {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $app -Force
     }
     if ($EnablePst) {
         $requirements = Join-Path $PSScriptRoot 'config\pst-requirements.txt'
         & $Python -m pip install --no-deps --only-binary ':all:' --require-hashes --target (Join-Path $app 'vendor') -r $requirements
         if ($LASTEXITCODE) { throw 'PST-import vereist CPython 3.12 x64. De optionele installatie is mislukt.' }
+    }
+    if ($EnableMailPhotos) {
+        & $Python -m pip install --no-deps --only-binary ':all:' --require-hashes --target (Join-Path $app 'vendor') -r (Join-Path $PSScriptRoot 'config\mail-photo-requirements.txt')
+        if ($LASTEXITCODE) { throw 'De installatie van de beeldverwerking voor CPython 3.12 x64 is mislukt.' }
     }
     $cli = Join-Path $State 'brain.cmd'
     $command = '"' + $Python + '" -X utf8 "' + (Join-Path $app 'secondbrain.py') + '" --state "' + $State + '"'

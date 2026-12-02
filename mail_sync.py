@@ -3,6 +3,7 @@ import base64
 from datetime import UTC, datetime, timedelta
 import email
 from email import policy as email_policy
+from email.utils import getaddresses
 import json
 from urllib.parse import quote, urlencode, urlsplit
 
@@ -10,6 +11,7 @@ from brain_core import encoded, iso, stamp
 from brain_sources import header_mail_details, html_to_text, mail_record
 from brain_store import stage
 from mail_oauth import GMAIL_API, GRAPH_API, MailError, access_token, credential_path, request_json
+from mail_photos import MAX_COUNT, MAX_SOURCE, preview
 
 GRAPH_FIELDS = ",".join((
     "id", "internetMessageId", "subject", "body", "from", "toRecipients", "ccRecipients",
@@ -63,12 +65,13 @@ def graph_record(item, alias, account):
     }, account["project"], store=cloud_store(alias, account))
 
 
-def graph_pages(token, earliest, latest):
+def graph_pages(token, earliest, latest, photos=False):
     lower, upper = (iso(value).replace("+00:00", "Z") for value in (earliest, latest))
     url = with_query(GRAPH_API + "/me/messages", **{
         "$select": GRAPH_FIELDS, "$top": 25, "$orderby": "lastModifiedDateTime asc",
         "$filter": f"lastModifiedDateTime ge {lower} and lastModifiedDateTime lt {upper}",
-        "$expand": f"singleValueExtendedProperties($filter=id eq '{SENSITIVITY}')",
+        "$expand": f"singleValueExtendedProperties($filter=id eq '{SENSITIVITY}')" +
+                   (",attachments($select=id,contentType,size,isInline)" if photos else ""),
     })
     while url:
         parsed = urlsplit(url)
@@ -79,13 +82,47 @@ def graph_pages(token, earliest, latest):
         url = page.get("@odata.nextLink")
 
 
+def graph_mail_with_photos(item, alias, account, token):
+    row = graph_record(item, alias, account)
+    if not row or account.get("summary_photos") is not True:
+        return row
+    owner = account["email"].casefold()
+    if ((item.get("from") or {}).get("emailAddress",{}).get("address","").casefold() == owner
+            or not any(r.get("emailAddress",{}).get("address","").casefold() == owner for r in item.get("toRecipients",[]))):
+        return row
+    images = []
+    for attachment in item.get("attachments", []):
+        if (attachment.get("@odata.type") != "#microsoft.graph.fileAttachment"
+                or not (attachment.get("contentType") or "").lower().startswith("image/")
+                or not 0 < attachment.get("size", 0) <= MAX_SOURCE):
+            continue
+        endpoint = GRAPH_API + "/me/messages/" + quote(item["id"],safe="") + "/attachments/" + quote(attachment["id"],safe="")
+        try:
+            file = request_json(endpoint, token=token, headers={"Prefer":'IdType="ImmutableId"'})
+            if file.get("id") != attachment["id"] or len(file.get("contentBytes","")) > 4*((MAX_SOURCE+2)//3):
+                continue
+            photo = preview(base64.b64decode(file["contentBytes"],validate=True),file.get("contentId"))
+        except MailError as error:
+            if error.status == 404:
+                continue
+            raise
+        if photo:
+            images.append(photo)
+        if len(images) == MAX_COUNT:
+            break
+    if images:
+        row["messages"][0]["photos"] = images
+    return row
+
+
 def graph_collect(conn, token, account, alias, cursor):
     high = int(datetime.now(UTC).timestamp())
     initial = stamp(account["initial_since"])
     if high <= initial or (cursor and high <= cursor["high"]):
         raise ValueError("Controleer de begindatum en systeemklok van de mailbox.")
     low = max(initial, cursor["high"] - timedelta(minutes=15).total_seconds()) if cursor else initial
-    count = stage(conn, (graph_record(item, alias, account) for item in graph_pages(token, low, high)))
+    count = stage(conn, (graph_mail_with_photos(item, alias, account, token)
+                         for item in graph_pages(token, low, high, account.get("summary_photos") is True)))
     return count, {"high": high}
 
 
@@ -129,7 +166,26 @@ def gmail_record(token, mid, alias, account):
                    folder=mailbox(account, alias))
     if not details["sent"]:
         details["sent"] = int(item.get("internalDate", 0))
-    return mail_record(details, account["project"], store=cloud_store(alias, account))
+    row = mail_record(details, account["project"], store=cloud_store(alias, account))
+    owner = account["email"].casefold()
+    if (row and account.get("summary_photos") is True
+            and owner in {addr.casefold() for _,addr in getaddresses(mime.get_all("To",[]))}
+            and owner not in {addr.casefold() for _,addr in getaddresses(mime.get_all("From",[]))}):
+        images = []
+        def append_images(part):
+            if len(images) >= MAX_COUNT or part.get_content_maintype() == "message":
+                return
+            if part.is_multipart():
+                for child in part.iter_parts():
+                    append_images(child)
+            elif part.get_content_maintype() == "image":
+                photo = preview(part.get_payload(decode=True),str(part.get("Content-ID") or ""))
+                if photo:
+                    images.append(photo)
+        append_images(mime)
+        if images:
+            row["messages"][0]["photos"] = images
+    return row
 
 
 def gmail_collect(conn, token, account, alias, cursor):
@@ -154,7 +210,7 @@ def gmail_collect(conn, token, account, alias, cursor):
 def collect_mail(conn, state, accounts):
     queued = errors = 0
     for alias, account in accounts.items():
-        identity = encoded(account).decode()
+        identity = encoded({k:v for k,v in account.items() if k != "summary_photos"}).decode()
         conn.execute("BEGIN IMMEDIATE")
         try:
             if not stamp(account["initial_since"]):
