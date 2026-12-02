@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 from brain_core import encoded
 from brain_store import database
 from mail_oauth import GMAIL_API, GRAPH_API, MailError, connect, load_credentials, provider_endpoints, save_credentials
-from mail_sync import gmail_collect, graph_pages
+from mail_sync import gmail_collect, graph_pages, graph_mail_with_photos
 from secondbrain import receive, sync
 
 GRAPH = {"provider": "graph", "email": "graph@example.invalid", "project": "E-mail",
@@ -38,6 +38,32 @@ def gmail_message(mid):
 
 
 class MailSyncTest(unittest.TestCase):
+    def test_graph_photos_follow_received_mail_and_survive_ingestion(self):
+        from brain_store import validated
+        import io
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Installeer de optionele mailfoto-dependency voor deze test")
+        raw=io.BytesIO()
+        Image.new("RGB",(1200,900),"red").save(raw,"PNG")
+        item=graph_message("photo","[cid:frame]")
+        item.update({"from":{"emailAddress":{"address":"sender@example.invalid"}},
+                     "toRecipients":[{"emailAddress":{"address":GRAPH["email"]}}],
+                     "attachments":[{"id":"a","@odata.type":"#microsoft.graph.fileAttachment",
+                                     "contentType":"image/png","size":len(raw.getvalue())}]})
+        account=dict(GRAPH,summary_photos=True)
+        with patch("mail_sync.request_json",return_value={"id":"a","contentId":"<Frame>",
+                   "contentBytes":base64.b64encode(raw.getvalue()).decode()}) as fetch:
+            row=validated(encoded(graph_mail_with_photos(item,"alias",account,"test")))
+            photo,=row["messages"][0]["photos"]
+            self.assertEqual(photo["cid"],"frame")
+            with Image.open(io.BytesIO(base64.b64decode(photo["data"]))) as decoded:
+                self.assertEqual(decoded.format,"JPEG")
+                self.assertLessEqual(decoded.width,960)
+            item["toRecipients"]=[]
+            self.assertNotIn("photos",graph_mail_with_photos(item,"alias",account,"test")["messages"][0])
+            self.assertEqual(fetch.call_count,1)
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

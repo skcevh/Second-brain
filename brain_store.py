@@ -128,6 +128,11 @@ def validated(payload):
                  repository=raw.get("repository"), ref=raw.get("ref"))
     if row is None:
         raise ValueError("Ongeldig record")
+    if row["source"] == "outlook" and len(messages) == 1 and len(raw["messages"]) == 1 and messages[0]["role"] == "mail":
+        from mail_photos import validated_photos
+        photos = validated_photos(raw["messages"][0].get("photos"))
+        if photos:
+            messages[0]["photos"] = photos
     return row
 
 
